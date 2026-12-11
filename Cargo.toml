@@ -58,6 +58,11 @@ git = "https://github.com/pop-os/libcosmic"
 [workspace.dependencies.cosmic-bg-config]
 git = "https://github.com/pop-os/cosmic-bg"
 
+# Dynamic (HEIC) wallpapers, from the cosmic-bg fork. Switch to
+# `git = "https://github.com/LeqitDev/cosmic-bg"` for builds that cannot see ../cosmic-bg.
+[workspace.dependencies.cosmic-bg-dynamic]
+path = "../cosmic-bg/dynamic"
+
 [workspace.dependencies.cosmic-comp-config]
 git = "https://github.com/pop-os/cosmic-comp"
 features = ["output"]
@@ -96,8 +101,8 @@ debug = true
 # cosmic-settings-config = { git = "https://github.com/pop-os/cosmic-settings-daemon//", branch = "input_nobuild" }
 
 # For development and testing purposes
-# [patch.'https://github.com/pop-os/cosmic-bg']
-# cosmic-bg-config = { path = "../cosmic-bg/config" }
+[patch.'https://github.com/pop-os/cosmic-bg']
+cosmic-bg-config = { path = "../cosmic-bg/config" }
 
 # [patch."https://github.com/pop-os/libcosmic"]
 # cosmic-config = { git = "https://github.com/pop-os/libcosmic//", branch = "bundles" }

@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use cosmic::iced::futures::channel::mpsc::Sender;
-use cosmic::iced::futures::{SinkExt, StreamExt, future};
+use cosmic::iced::futures::{SinkExt, Stream, StreamExt, future};
 use cosmic::iced::{Subscription, stream};
-use image::{ImageBuffer, Rgba};
+use image::{ImageBuffer, Rgba, RgbaImage};
+use std::pin::Pin;
 
 #[derive(Clone, Debug)]
 /// Event emitted by the wallpaper subscription
@@ -27,7 +28,8 @@ pub fn wallpapers(current_dir: PathBuf) -> cosmic::iced::Subscription<WallpaperE
         let current_dir = current_dir.clone();
         stream::channel(2, move |tx: Sender<WallpaperEvent>| async move {
             let current_dir = current_dir.clone();
-            if let Err(err) = inner(tx, current_dir).await {
+            let images = cosmic_settings_wallpaper::load_each_from_path(current_dir).await;
+            if let Err(err) = inner(tx, images).await {
                 tracing::error!("Wallpapers subscription error: {:?}", err);
             }
             future::pending().await
@@ -35,10 +37,30 @@ pub fn wallpapers(current_dir: PathBuf) -> cosmic::iced::Subscription<WallpaperE
     })
 }
 
-async fn inner(tx: Sender<WallpaperEvent>, current_dir: PathBuf) -> anyhow::Result<()> {
-    tx.clone().send(WallpaperEvent::Loading).await?;
+/// Identifies the dynamic wallpaper subscription for a directory, apart from
+/// the one loading the images in that directory.
+#[derive(Hash)]
+struct DynamicDir(PathBuf);
 
-    let mut stream = cosmic_settings_wallpaper::load_each_from_path(current_dir).await;
+/// Loads the dynamic (HEIF/HEIC) wallpapers in a directory.
+pub fn dynamic_wallpapers(dir: PathBuf) -> cosmic::iced::Subscription<WallpaperEvent> {
+    Subscription::run_with(DynamicDir(dir), |DynamicDir(dir): &DynamicDir| {
+        let dir = dir.clone();
+        stream::channel(2, move |tx: Sender<WallpaperEvent>| async move {
+            let images = cosmic_settings_wallpaper::load_each_dynamic_from_path(dir.clone()).await;
+            if let Err(err) = inner(tx, images).await {
+                tracing::error!("Dynamic wallpapers subscription error: {:?}", err);
+            }
+            future::pending().await
+        })
+    })
+}
+
+async fn inner(
+    tx: Sender<WallpaperEvent>,
+    mut stream: Pin<Box<dyn Send + Stream<Item = (PathBuf, RgbaImage, RgbaImage)>>>,
+) -> anyhow::Result<()> {
+    tx.clone().send(WallpaperEvent::Loading).await?;
 
     while let Some((path, display, selection)) = stream.next().await {
         if let Err(e) = tx

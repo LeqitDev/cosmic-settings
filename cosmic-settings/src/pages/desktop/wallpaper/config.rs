@@ -13,6 +13,7 @@ const VERSION: u64 = 1;
 const CURRENT_FOLDER: &str = "current-folder";
 const CUSTOM_COLORS: &str = "custom-colors";
 const CUSTOM_IMAGES: &str = "custom-images";
+const DYNAMIC_FOLDER: &str = "dynamic-folder";
 const RECENT_FOLDERS: &str = "recent-folders";
 const BACKGROUNDS_DIR: &str = "backgrounds";
 const ROTATION_FREQUENCY: &str = "rotation-frequency";
@@ -24,6 +25,7 @@ pub struct Config {
     pub(super) current_folder: Option<PathBuf>,
     custom_colors: Vec<wallpaper::Color>,
     custom_images: Vec<PathBuf>,
+    dynamic_folder: Option<PathBuf>,
     recent_folders: VecDeque<PathBuf>,
     pub rotation_frequency: u64,
 }
@@ -52,6 +54,11 @@ impl Config {
         if let Ok(path) = context.get::<Option<PathBuf>>(CURRENT_FOLDER) {
             // Set current folder if it exists.
             config.current_folder = path.filter(|path| path.exists());
+        }
+
+        // Get the folder of dynamic wallpapers, if it still exists.
+        if let Ok(path) = context.get::<Option<PathBuf>>(DYNAMIC_FOLDER) {
+            config.dynamic_folder = path.filter(|path| path.is_dir());
         }
 
         // Get custom colors stored in cosmic-config.
@@ -145,6 +152,25 @@ impl Config {
     ) -> Result<(), cosmic_config::Error> {
         let result = self.update(CURRENT_FOLDER, &folder);
         self.current_folder = folder;
+        result
+    }
+
+    /// The folder of dynamic (HEIF/HEIC) wallpapers shown on the page, and
+    /// picked from at boot when the random dynamic wallpaper is enabled.
+    #[must_use]
+    pub fn dynamic_folder(&self) -> Option<&Path> {
+        self.dynamic_folder.as_deref()
+    }
+
+    /// Sets the folder of dynamic wallpapers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the on-disk configuration could not be updated.
+    pub fn set_dynamic_folder(&mut self, folder: PathBuf) -> Result<(), cosmic_config::Error> {
+        let folder = Some(folder);
+        let result = self.update(DYNAMIC_FOLDER, &folder);
+        self.dynamic_folder = folder;
         result
     }
 

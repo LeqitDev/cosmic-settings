@@ -539,6 +539,12 @@ fn preview(config: Option<Config>, fallback: Srgba) -> Preview {
             }
         }
         Some(cosmic_bg_config::Source::Color(color)) => Preview::Color(color),
+        Some(cosmic_bg_config::Source::Dynamic(path)) => {
+            match wallpaper::dynamic_preview_path(&path) {
+                Some(path) => Preview::Wallpaper(path, colored(fallback.into())),
+                None => Preview::Color(colored(fallback.into())),
+            }
+        }
         None => Preview::Color(colored(fallback.into())),
     }
 }

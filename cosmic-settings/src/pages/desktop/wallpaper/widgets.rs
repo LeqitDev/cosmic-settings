@@ -11,6 +11,7 @@ use cosmic::widget::{Space, button, container};
 use cosmic::{Element, iced};
 use cosmic_settings_wallpaper as wallpaper;
 use slotmap::DefaultKey;
+use std::path::Path;
 use std::sync::OnceLock;
 
 const COLOR_WIDTH: u16 = 70;
@@ -158,6 +159,27 @@ pub fn wallpaper_select_options(
     }
 
     flex_select_row(vec)
+}
+
+/// Dynamic (HEIF/HEIC) wallpaper selection list
+#[must_use]
+pub fn dynamic_select_options<'a>(
+    page: &'a super::Page,
+    selected: Option<&Path>,
+) -> Element<'a, Message> {
+    flex_select_row(
+        page.dynamic
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                cosmic::widget::button::image(entry.handle.clone())
+                    .selected(selected == Some(entry.path.as_path()))
+                    .on_press(Message::DynamicSelect(index))
+                    .into()
+            })
+            .collect(),
+    )
 }
 
 fn flex_select_row(elements: Vec<Element<'_, Message>>) -> Element<'_, Message> {

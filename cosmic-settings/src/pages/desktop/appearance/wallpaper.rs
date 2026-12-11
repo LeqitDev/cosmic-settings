@@ -44,6 +44,12 @@ fn active_wallpapers(mode: Mode) -> Vec<Wallpaper> {
                 Wallpaper::Image(path)
             }
             cosmic_bg_config::Source::Color(color) => Wallpaper::Color(color.clone()),
+            cosmic_bg_config::Source::Dynamic(path) => {
+                let Some(path) = wallpaper::dynamic_preview_path(path) else {
+                    continue;
+                };
+                Wallpaper::Image(path)
+            }
         };
 
         if !wallpapers.contains(&wallpaper) {

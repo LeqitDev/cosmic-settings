@@ -340,6 +340,14 @@ wallpaper = Wallpaper
     .plural = Wallpapers
     .same = Same wallpaper on all displays
     .slide = Slideshow
+    .dynamic = Dynamic wallpapers
+    .dynamic-folder-dialog = Choose folder of dynamic wallpapers
+    .dynamic-random = Random dynamic wallpaper on each boot
+    .change-folder = Change folder
+    .location = Location
+    .location-desc = Matches dynamic wallpapers to the position of the sun. Takes effect the next time the wallpaper loads.
+    .latitude = Latitude
+    .longitude = Longitude
 
 add-color = Add color
 add-image = Add image

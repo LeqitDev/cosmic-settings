@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 cosmic-bg-config = { workspace = true }
+cosmic-bg-dynamic = { workspace = true }
 cosmic-randr-shell = { workspace = true }
 dirs = "7.0.0"
 eyre = "0.6.14"

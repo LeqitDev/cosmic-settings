@@ -153,6 +153,8 @@ pub async fn load_each_from_path(
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file())
         .map(|entry| entry.path().to_path_buf())
+        // cosmic-bg shows these only as a dynamic source, not as images.
+        .filter(|path| !cosmic_bg_config::dynamic::is_dynamic_wallpaper(path))
         .collect();
 
     let future = futures_util::stream::iter(candidate_paths)
@@ -183,6 +185,96 @@ pub async fn load_each_from_path(
 
     Box::pin(future)
 }
+
+/// Loads the dynamic (HEIF/HEIC) wallpapers directly within `path`, with
+/// their thumbnails. Their images are large, so fewer are decoded at once.
+pub async fn load_each_dynamic_from_path(
+    path: PathBuf,
+) -> Pin<Box<dyn Send + Stream<Item = (PathBuf, RgbaImage, RgbaImage)>>> {
+    let candidate_paths = cosmic_bg_config::dynamic::dynamic_wallpapers(&path);
+
+    let future = futures_util::stream::iter(candidate_paths)
+        .map(|path| tokio::task::spawn_blocking(move || load_image_with_thumbnail(path)))
+        .buffered(2)
+        .filter_map(|value| async { value.ok().flatten() })
+        .take(500);
+
+    Box::pin(future)
+}
+
+/// The image a dynamic wallpaper shows right now, scaled down for the
+/// display preview, along with its index within the file.
+///
+/// Returns `None` if that image is `known_index` already, as nothing needs
+/// decoding then, or if the wallpaper cannot be read. Takes up to a couple
+/// of seconds, so it is meant for a blocking thread.
+#[must_use]
+pub fn dynamic_preview(
+    path: &Path,
+    location: Option<(f64, f64)>,
+    known_index: Option<usize>,
+) -> Option<(usize, RgbaImage)> {
+    let location = location.map(|(latitude, longitude)| cosmic_bg_dynamic::Location {
+        latitude,
+        longitude,
+    });
+
+    let index = cosmic_bg_dynamic::DynamicWallpaperManager::from_path(path, location)
+        .inspect_err(|why| tracing::error!(?path, ?why, "cannot read dynamic wallpaper"))
+        .ok()?
+        .image_index();
+
+    if known_index == Some(index) {
+        return None;
+    }
+
+    let image = cosmic_bg_dynamic::decode_image(path, index)
+        .inspect_err(|why| tracing::error!(?path, ?why, "cannot decode dynamic wallpaper"))
+        .ok()?;
+
+    // Scale down in two steps: a cheap one to about four times the preview
+    // size, then a good one, as these images are up to 11000 pixels wide.
+    let image = image.thumbnail(1200, 1200);
+    Some((index, resize_thumbnail(&image, 300, 169).to_rgba8()))
+}
+
+/// The file a dynamic source shows: the source itself if it is a file, or
+/// for a directory the wallpaper cosmic-bg picked from it for this boot, or
+/// failing that the first in it.
+#[must_use]
+pub fn dynamic_file(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+
+    cosmic_bg_config::dynamic::current_pick(path).or_else(|| {
+        cosmic_bg_config::dynamic::dynamic_wallpapers(path)
+            .into_iter()
+            .next()
+    })
+}
+
+/// A previously cached thumbnail of what a dynamic source shows, as an
+/// image file anything can display. Decodes nothing, so it is cheap enough
+/// for building a view; `None` until the wallpaper page has cached one.
+#[must_use]
+pub fn dynamic_preview_path(path: &Path) -> Option<PathBuf> {
+    let file = dynamic_file(path)?;
+    thumbnail_cache_path(cache_dir()?.as_path(), &file).filter(|path| path.exists())
+}
+
+/// Where the thumbnail of the image at `path` is cached.
+fn thumbnail_cache_path(cache_dir: &Path, path: &Path) -> Option<PathBuf> {
+    let ctime = path.metadata().and_then(|meta| meta.created()).ok()?;
+    // Search for thumbnail by a unique hash string.
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    ctime.hash(&mut hasher);
+    let hash = hasher.finish();
+
+    Some(cache_dir.join(format!("{hash:x}.png")))
+}
+
 
 #[must_use]
 pub fn load_image_with_thumbnail(
@@ -256,16 +348,8 @@ fn load_thumbnail(
     path: &Path,
 ) -> Option<ImageOperation> {
     if let Some(cache_dir) = cache_dir
-        && let Ok(ctime) = path.metadata().and_then(|meta| meta.created())
+        && let Some(thumbnail_path) = thumbnail_cache_path(cache_dir, path)
     {
-        // Search for thumbnail by a unique hash string.
-        let mut hasher = DefaultHasher::new();
-        path.hash(&mut hasher);
-        ctime.hash(&mut hasher);
-        let hash = hasher.finish();
-
-        let thumbnail_path = cache_dir.join(format!("{hash:x}.png"));
-
         if thumbnail_path.exists() {
             if let Some(image) = open_image(input_buffer, &thumbnail_path) {
                 return Some(ImageOperation::Cached(image));
@@ -288,6 +372,13 @@ fn load_thumbnail(
 }
 
 fn open_image(input_buffer: &mut Vec<u8>, path: &Path) -> Option<DynamicImage> {
+    // The image crate cannot decode HEIF; a preview-sized image will do.
+    if cosmic_bg_config::dynamic::is_dynamic_wallpaper(path) {
+        return cosmic_bg_dynamic::decode_thumbnail(path, 600)
+            .inspect_err(|why| tracing::error!(?path, ?why, "dynamic wallpaper decode failed"))
+            .ok();
+    }
+
     const SUPPORTED_FORMATS: &[&[u8]] = &[
         "jpg".as_bytes(),
         "jpeg".as_bytes(),

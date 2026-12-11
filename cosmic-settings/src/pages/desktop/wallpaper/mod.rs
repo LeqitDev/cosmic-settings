@@ -10,6 +10,7 @@ use url::Url;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[cfg(feature = "xdg-portal")]
 use cosmic::dialog::file_chooser;
@@ -20,10 +21,11 @@ use cosmic::widget::segmented_button::{self, SingleSelectModel};
 use cosmic::widget::space::horizontal as horizontal_space;
 use cosmic::widget::{
     ColorPickerModel, ContextDrawer, button, dropdown, icon, list_column, row, settings, tab_bar,
+    text_input,
     text,
 };
 use cosmic::{Apply, Element, Task, surface};
-use cosmic_bg_config::Source;
+use cosmic_bg_config::{SamplingMethod, Source};
 use cosmic_settings_page::{self as page, Section, section};
 use cosmic_settings_wallpaper::{self as wallpaper, Entry, ScalingMode};
 use image::imageops::FilterType::Lanczos3;
@@ -102,6 +104,26 @@ pub enum Message {
     /// State change from cosmic-bg
     UpdateState(cosmic_bg_config::state::State),
     Surface(surface::Action<crate::app::Message>),
+    /// Opens a dialog for choosing the folder of dynamic wallpapers.
+    DynamicFolderDialog,
+    /// Sets the folder of dynamic wallpapers.
+    #[cfg(feature = "xdg-portal")]
+    DynamicFolder(Arc<Result<Url, file_chooser::Error>>),
+    /// Emits an event from loading the dynamic wallpapers.
+    DynamicEvent(WallpaperEvent),
+    /// Selects a dynamic wallpaper, by its position in the dynamic wallpaper list.
+    DynamicSelect(usize),
+    /// If set, cosmic-bg picks a random dynamic wallpaper from the folder on each boot.
+    DynamicRandom(bool),
+    /// The image a dynamic wallpaper shows now, as `(file, index, image)`, was
+    /// decoded for the display preview.
+    DynamicPreview(Option<Arc<(PathBuf, usize, Image)>>),
+    /// Checks whether the dynamic wallpaper moved on to another image.
+    DynamicTick,
+    /// Edits the latitude used by sun-position based dynamic wallpapers.
+    Latitude(String),
+    /// Edits the longitude used by sun-position based dynamic wallpapers.
+    Longitude(String),
 }
 
 impl From<Message> for crate::app::Message {
@@ -118,6 +140,8 @@ pub enum Category {
     AddFolder,
     /// Changes the view to the color view.
     Colors,
+    /// Changes the view to the dynamic (HEIF/HEIC) wallpapers.
+    Dynamic,
     /// Changes the view to an added folder.
     RecentFolder(usize),
     /// Changes the view to the system wallpaper view.
@@ -189,6 +213,69 @@ pub struct Page {
 
     /// Whether the next update should write the selected wallpaper to config.
     config_dirty: bool,
+
+    /// Dynamic (HEIF/HEIC) wallpapers and their settings.
+    dynamic: Dynamic,
+}
+
+/// Dynamic (HEIF/HEIC) wallpapers, which show an image matching the sun's
+/// position out of several.
+#[derive(Default)]
+struct Dynamic {
+    /// The wallpapers in the dynamic folder, in the order they loaded.
+    entries: Vec<DynamicEntry>,
+    /// The image the active dynamic wallpaper shows now, as
+    /// `(file, index, image)`.
+    preview: Option<(PathBuf, usize, Image)>,
+    /// The file the preview was last requested for.
+    requested: Option<PathBuf>,
+    /// Latitude as typed, for sun-position based wallpapers.
+    latitude: String,
+    /// Longitude as typed, for sun-position based wallpapers.
+    longitude: String,
+}
+
+/// A wallpaper in the dynamic folder.
+struct DynamicEntry {
+    path: PathBuf,
+    /// Thumbnail for the display preview.
+    display: Image,
+    /// Thumbnail for the selection grid.
+    handle: ImageHandle,
+}
+
+impl Dynamic {
+    fn new() -> Self {
+        let (latitude, longitude) = cosmic_bg_config::location()
+            .map(|(latitude, longitude)| (latitude.to_string(), longitude.to_string()))
+            .unwrap_or_default();
+
+        Self {
+            latitude,
+            longitude,
+            ..Self::default()
+        }
+    }
+
+    /// Store the typed location if it is a valid one.
+    fn save_location(&self) {
+        let (Ok(latitude), Ok(longitude)) = (
+            self.latitude.trim().parse::<f64>(),
+            self.longitude.trim().parse::<f64>(),
+        ) else {
+            return;
+        };
+
+        if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+            return;
+        }
+
+        if cosmic_bg_config::location() != Some((latitude, longitude))
+            && let Err(why) = cosmic_bg_config::set_location(latitude, longitude)
+        {
+            tracing::error!(?why, "failed to store location for dynamic wallpapers");
+        }
+    }
 }
 
 impl page::Page<crate::pages::Message> for Page {
@@ -242,6 +329,9 @@ impl page::Page<crate::pages::Message> for Page {
         self.selection = Context::default();
         self.outputs = SingleSelectModel::builder().text_ellipsize_end().build();
         self.config_dirty = false;
+        self.dynamic.entries.clear();
+        self.dynamic.preview = None;
+        self.dynamic.requested = None;
 
         // Cancel the on_enter task if it was running.
         if let Some(handle) = self.on_enter_handle.take() {
@@ -276,7 +366,7 @@ impl page::Page<crate::pages::Message> for Page {
         &self,
         core: &cosmic::Core,
     ) -> cosmic::iced::Subscription<crate::pages::Message> {
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             core.watch_state::<cosmic_bg_config::state::State>(cosmic_bg_config::NAME)
                 .map(|update| {
                     crate::pages::Message::DesktopWallpaper(Message::UpdateState(update.config))
@@ -284,6 +374,23 @@ impl page::Page<crate::pages::Message> for Page {
             crate::subscription::wallpapers(self.config.current_folder())
                 .map(|event| crate::pages::Message::DesktopWallpaper(Message::Event(event))),
         ];
+
+        if let Some(folder) = self.config.dynamic_folder() {
+            subscriptions.push(
+                crate::subscription::dynamic_wallpapers(folder.to_path_buf()).map(|event| {
+                    crate::pages::Message::DesktopWallpaper(Message::DynamicEvent(event))
+                }),
+            );
+        }
+
+        // Keep the preview of a dynamic wallpaper in step with the sun.
+        if self.selection.active.is_dynamic() {
+            subscriptions.push(
+                cosmic::iced::time::every(Duration::from_secs(5 * 60))
+                    .map(|_| crate::pages::Message::DesktopWallpaper(Message::DynamicTick)),
+            );
+        }
+
         Subscription::batch(subscriptions)
     }
 }
@@ -308,7 +415,10 @@ impl Default for Page {
 
                 categories.insert(dropdown::multi::list(
                     None,
-                    vec![(fl!("wallpaper", "plural"), Category::Wallpapers)],
+                    vec![
+                        (fl!("wallpaper", "plural"), Category::Wallpapers),
+                        (fl!("wallpaper", "dynamic"), Category::Dynamic),
+                    ],
                 ));
 
                 categories.insert(dropdown::multi::list(
@@ -361,6 +471,7 @@ impl Default for Page {
             selection: Context::default(),
             update_config: None,
             config_dirty: false,
+            dynamic: Dynamic::new(),
         };
 
         page.assign_recent_folders();
@@ -420,7 +531,7 @@ impl Page {
 
         match &entry.source {
             Source::Path(path) => wallpaper::preview_path(path),
-            Source::Color(_) => None,
+            Source::Color(_) | Source::Dynamic(_) => None,
         }
     }
 
@@ -434,7 +545,7 @@ impl Page {
         } else {
             match self.config.current_image(output)? {
                 Source::Path(path) => Some(path),
-                Source::Color(_) => None,
+                Source::Color(_) | Source::Dynamic(_) => None,
             }
         }
     }
@@ -465,6 +576,8 @@ impl Page {
             }
 
             Choice::Color(_) => None,
+
+            Choice::Dynamic(_) | Choice::DynamicRandom => self.dynamic_display_image(),
         };
 
         let Some(image) = choice else {
@@ -509,6 +622,107 @@ impl Page {
             image.height(),
             image.to_vec(),
         ));
+    }
+
+    /// The dynamic wallpaper file the active choice shows.
+    fn dynamic_file(&self) -> Option<PathBuf> {
+        match &self.selection.active {
+            Choice::Dynamic(path) => Some(path.clone()),
+
+            Choice::DynamicRandom => {
+                let dir = match &self.active_background().source {
+                    Source::Dynamic(dir) if dir.is_dir() => dir.clone(),
+                    _ => self.config.dynamic_folder()?.to_path_buf(),
+                };
+
+                // What cosmic-bg shows, if it shows the mode being edited.
+                let on_screen = self.target_mode.is_none_or(|mode| {
+                    mode == crate::pages::desktop::appearance::theme_bundles::on_screen_mode()
+                });
+                if on_screen
+                    && let Some(output) = self.config_output()
+                    && let Some(Source::Dynamic(file)) = self.config.current_image(output)
+                    && file.parent() == dir.canonicalize().ok().as_deref()
+                {
+                    return Some(file);
+                }
+
+                wallpaper::dynamic_file(&dir)
+            }
+
+            _ => None,
+        }
+    }
+
+    /// The image to preview the active dynamic wallpaper with: the image it
+    /// shows now if that was decoded, otherwise its thumbnail.
+    fn dynamic_display_image(&self) -> Option<&Image> {
+        let file = self.dynamic_file()?;
+
+        if let Some((path, _index, image)) = &self.dynamic.preview
+            && *path == file
+        {
+            return Some(image);
+        }
+
+        self.dynamic
+            .entries
+            .iter()
+            .find(|entry| entry.path == file)
+            .map(|entry| &entry.display)
+    }
+
+    /// Decode the image the active dynamic wallpaper shows now, for the
+    /// display preview, unless it was requested already. `force` checks
+    /// again whether that image changed with the time of day.
+    fn request_dynamic_preview(&mut self, force: bool) -> Task<crate::app::Message> {
+        let Some(file) = self.dynamic_file() else {
+            return Task::none();
+        };
+
+        if !force && self.dynamic.requested.as_ref() == Some(&file) {
+            return Task::none();
+        }
+        self.dynamic.requested = Some(file.clone());
+
+        let known_index = self
+            .dynamic
+            .preview
+            .as_ref()
+            .filter(|(path, _, _)| *path == file)
+            .map(|(_, index, _)| *index);
+        let location = cosmic_bg_config::location();
+
+        cosmic::task::future(async move {
+            let preview = tokio::task::spawn_blocking(move || {
+                wallpaper::dynamic_preview(&file, location, known_index)
+                    .map(|(index, image)| Arc::new((file, index, image)))
+            })
+            .await
+            .ok()
+            .flatten();
+
+            Message::DynamicPreview(preview)
+        })
+    }
+
+    /// Opens a dialog for choosing the folder of dynamic wallpapers.
+    fn dynamic_folder_dialog() -> Task<crate::app::Message> {
+        #[cfg(feature = "xdg-portal")]
+        return cosmic::task::future(async {
+            let dialog_result = file_chooser::open::Dialog::new()
+                .title(fl!("wallpaper", "dynamic-folder-dialog"))
+                .accept_label(fl!("dialog-add"))
+                .modal(false)
+                .open_folder()
+                .await
+                .map(|response| response.url().to_owned());
+
+            Message::DynamicFolder(Arc::new(dialog_result))
+        });
+
+        #[cfg(not(feature = "xdg-portal"))]
+        Task::none()
     }
 
     fn config_output(&self) -> Option<&str> {
@@ -582,6 +796,30 @@ impl Page {
             }
 
             Choice::Color(ref color) => Entry::new(output, wallpaper::Source::Color(color.clone())),
+
+            Choice::Dynamic(ref path) => {
+                match self.config_entry(output, wallpaper::Source::Dynamic(path.clone())) {
+                    Some(entry) => entry,
+                    None => {
+                        self.reload_background_config(&context);
+                        return;
+                    }
+                }
+            }
+
+            // cosmic-bg picks a wallpaper from the folder once per boot.
+            Choice::DynamicRandom => {
+                let entry = self.config.dynamic_folder().and_then(|folder| {
+                    self.config_entry(output, wallpaper::Source::Dynamic(folder.to_path_buf()))
+                });
+                match entry {
+                    Some(entry) => entry.sampling_method(SamplingMethod::Random),
+                    None => {
+                        self.reload_background_config(&context);
+                        return;
+                    }
+                }
+            }
         };
 
         wallpaper::set(&mut self.wallpaper_service_config, &context, entry);
@@ -711,6 +949,14 @@ impl Page {
                 self.cache_display_image();
             }
 
+            // Only shows the dynamic wallpapers; one is set once selected.
+            Category::Dynamic => {
+                if self.config.dynamic_folder().is_none() {
+                    self.categories.selected = Some(category);
+                    return Self::dynamic_folder_dialog();
+                }
+            }
+
             Category::RecentFolder(id) => {
                 if let Some(path) = self.config.recent_folders().get(id).cloned()
                     && let Err(why) = self.config.set_current_folder(Some(path.clone()))
@@ -772,6 +1018,11 @@ impl Page {
 
     /// Updates configuration for wallpaper image.
     fn config_wallpaper_entry(&self, output: String, path: PathBuf) -> Option<Entry> {
+        self.config_entry(output, wallpaper::Source::Path(path))
+    }
+
+    /// Configuration for an image source, keeping the output's other settings.
+    fn config_entry(&self, output: String, source: wallpaper::Source) -> Option<Entry> {
         let scaling_mode = match self.selected_fit {
             ZOOM => ScalingMode::Zoom,
             FIT => ScalingMode::Fit([0.0, 0.0, 0.0]),
@@ -786,7 +1037,7 @@ impl Page {
                 .find(|entry| entry.output == output)
         };
 
-        let entry = Entry::new(output, wallpaper::Source::Path(path))
+        let entry = Entry::new(output, source)
             .scaling_mode(scaling_mode)
             .rotation_frequency(self.config.rotation_frequency);
 
@@ -794,6 +1045,7 @@ impl Page {
             entry
                 .sampling_method(old_entry.sampling_method)
                 .filter_method(old_entry.filter_method.clone())
+                .transition_duration(old_entry.transition_duration)
         } else {
             entry
         }
@@ -818,9 +1070,125 @@ impl Page {
     pub fn update(&mut self, message: Message) -> Task<crate::app::Message> {
         match message {
             Message::UpdateState(_state) => {
-                if let Choice::Slideshow = self.selection.active {
+                if let Choice::Slideshow | Choice::DynamicRandom = self.selection.active {
                     self.cache_display_image();
                 }
+            }
+
+            Message::DynamicFolderDialog => return Self::dynamic_folder_dialog(),
+
+            #[cfg(feature = "xdg-portal")]
+            Message::DynamicFolder(result) => {
+                let path = match dialog_response(result) {
+                    DialogResponse::Path(path) => path,
+                    DialogResponse::Paths(_) => {
+                        tracing::warn!("unexpected multi-path response for folder dialog");
+                        return Task::none();
+                    }
+                    DialogResponse::Error(why) => {
+                        tracing::error!(why, "dialog response error");
+                        return Task::none();
+                    }
+                };
+
+                if path.is_dir() {
+                    tracing::info!(?path, "opening dynamic wallpaper folder");
+                    if let Err(why) = self.config.set_dynamic_folder(path) {
+                        tracing::error!(?why, "failed to set dynamic wallpaper folder");
+                    }
+                    self.categories.selected = Some(Category::Dynamic);
+
+                    // A random wallpaper is to come from the new folder.
+                    if let Choice::DynamicRandom = self.selection.active {
+                        self.dynamic.requested = None;
+                        self.config_dirty = true;
+                    }
+                }
+            }
+
+            Message::DynamicEvent(event) => match event {
+                WallpaperEvent::Loading => self.dynamic.entries.clear(),
+
+                WallpaperEvent::Load {
+                    path,
+                    display,
+                    selection,
+                } => {
+                    if !self.dynamic.entries.iter().any(|entry| entry.path == path) {
+                        let shown = self.dynamic_file().as_ref() == Some(&path);
+                        self.dynamic.entries.push(DynamicEntry {
+                            path,
+                            display,
+                            handle: ImageHandle::from_rgba(
+                                selection.width(),
+                                selection.height(),
+                                selection.into_vec(),
+                            ),
+                        });
+
+                        if shown && self.cached_display_handle.is_none() {
+                            self.cache_display_image();
+                        }
+                    }
+                }
+
+                WallpaperEvent::Loaded => {
+                    if self.selection.active.is_dynamic() {
+                        self.cache_display_image();
+                    }
+                }
+
+                WallpaperEvent::Error(error) => {
+                    tracing::error!("Failed to load dynamic wallpaper: {}", error);
+                }
+            },
+
+            Message::DynamicSelect(index) => {
+                if let Some(entry) = self.dynamic.entries.get(index) {
+                    self.selection.active = Choice::Dynamic(entry.path.clone());
+                    self.cache_display_image();
+                    self.config_dirty = true;
+                }
+            }
+
+            Message::DynamicRandom(enable) => {
+                if enable {
+                    if self.config.dynamic_folder().is_none() {
+                        return Self::dynamic_folder_dialog();
+                    }
+                    self.selection.active = Choice::DynamicRandom;
+                } else {
+                    // Keep the wallpaper that was picked for this boot.
+                    let Some(file) = self
+                        .dynamic_file()
+                        .or_else(|| self.dynamic.entries.first().map(|e| e.path.clone()))
+                    else {
+                        return Task::none();
+                    };
+                    self.selection.active = Choice::Dynamic(file);
+                }
+
+                self.cache_display_image();
+                self.config_dirty = true;
+            }
+
+            Message::DynamicPreview(preview) => {
+                if let Some(preview) = preview.and_then(Arc::into_inner) {
+                    self.dynamic.preview = Some(preview);
+                    self.cache_display_image();
+                }
+            }
+
+            Message::DynamicTick => return self.request_dynamic_preview(true),
+
+            Message::Latitude(latitude) => {
+                self.dynamic.latitude = latitude;
+                self.dynamic.save_location();
+            }
+
+            Message::Longitude(longitude) => {
+                self.dynamic.longitude = longitude;
+                self.dynamic.save_location();
             }
 
             Message::CacheDisplayImage => self.cache_display_image(),
@@ -1054,7 +1422,13 @@ impl Page {
 
             Message::Event(event) => match event {
                 WallpaperEvent::Loading => {
+                    let active = std::mem::take(&mut self.selection.active);
                     self.selection = Context::default();
+
+                    // A dynamic wallpaper is not among the images loaded here.
+                    if active.is_dynamic() {
+                        self.selection.active = active;
+                    }
                 }
                 WallpaperEvent::Load {
                     path,
@@ -1098,6 +1472,7 @@ impl Page {
                                 self.selection.add_custom_color(color.clone());
                                 Choice::Color(color.clone())
                             }
+                            Source::Dynamic(ref path) => Choice::dynamic(path),
                         }
                     }
                 }
@@ -1137,6 +1512,8 @@ impl Page {
                     self.update_config = Some((custom_images, update.displays));
                 }
 
+                let dynamic_preview = self.request_dynamic_preview(false);
+
                 // Load preview images concurrently for each custom image stored in the on-disk config.
                 return cosmic::task::batch(
                     self.config
@@ -1156,7 +1533,8 @@ impl Page {
                             crate::app::Message,
                         >(
                             Message::CacheDisplayImage
-                        ))),
+                        )))
+                        .chain(std::iter::once(dynamic_preview)),
                 );
             }
             Message::Surface(a) => {
@@ -1167,6 +1545,10 @@ impl Page {
         if self.config_dirty {
             self.config_dirty = false;
             self.config_apply();
+        }
+
+        if self.selection.active.is_dynamic() {
+            return self.request_dynamic_preview(false);
         }
         Task::none()
     }
@@ -1199,6 +1581,32 @@ impl Page {
             wallpaper::Source::Color(ref color) => {
                 self.selection.active = Choice::Color(color.clone());
                 self.categories.selected = Some(Category::Colors);
+                self.cache_display_image();
+            }
+
+            wallpaper::Source::Dynamic(ref path) => {
+                self.selection.active = Choice::dynamic(path);
+                self.categories.selected = Some(Category::Dynamic);
+
+                // Show the folder this wallpaper is in, if none was chosen yet.
+                if self.config.dynamic_folder().is_none() {
+                    let folder = if path.is_dir() {
+                        Some(path.clone())
+                    } else {
+                        path.parent().map(Path::to_path_buf)
+                    };
+                    if let Some(folder) = folder.filter(|folder| folder.is_dir())
+                        && let Err(why) = self.config.set_dynamic_folder(folder)
+                    {
+                        tracing::error!(?why, "failed to set dynamic wallpaper folder");
+                    }
+                }
+
+                match entry.scaling_mode {
+                    ScalingMode::Zoom | ScalingMode::Stretch => self.selected_fit = ZOOM,
+                    ScalingMode::Fit(_) => self.selected_fit = FIT,
+                }
+
                 self.cache_display_image();
             }
         }
@@ -1267,6 +1675,26 @@ enum Choice {
     Wallpaper(DefaultKey),
     Color(wallpaper::Color),
     Slideshow,
+    /// A dynamic (HEIF/HEIC) wallpaper file.
+    Dynamic(PathBuf),
+    /// A dynamic wallpaper picked from the dynamic folder on each boot.
+    DynamicRandom,
+}
+
+impl Choice {
+    /// The choice for a dynamic wallpaper source: a file, or a directory to
+    /// pick from on each boot.
+    fn dynamic(path: &Path) -> Self {
+        if path.is_dir() {
+            Self::DynamicRandom
+        } else {
+            Self::Dynamic(path.to_path_buf())
+        }
+    }
+
+    fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic(_) | Self::DynamicRandom)
+    }
 }
 
 impl Default for Choice {
@@ -1344,6 +1772,11 @@ pub fn settings() -> Section<crate::pages::Message> {
         fit_label = fl!("wallpaper", "fit");
         slide_label = fl!("wallpaper", "slide");
         change_label = fl!("wallpaper", "change");
+        dynamic_random_label = fl!("wallpaper", "dynamic-random");
+        location_label = fl!("wallpaper", "location");
+        location_desc = fl!("wallpaper", "location-desc");
+        latitude_label = fl!("wallpaper", "latitude");
+        longitude_label = fl!("wallpaper", "longitude");
     });
 
     Section::default()
@@ -1356,7 +1789,7 @@ pub fn settings() -> Section<crate::pages::Message> {
             // Slideshow is enabled if the effective background is a directory.
             let mut slideshow_enabled = match &page.active_background().source {
                 Source::Path(path) => path.is_dir(),
-                Source::Color(_) => false,
+                Source::Color(_) | Source::Dynamic(_) => false,
             };
 
             children.push(crate::widget::display_container(
@@ -1379,6 +1812,13 @@ pub fn settings() -> Section<crate::pages::Message> {
                             SIMULATED_HEIGHT,
                             Some(0.0),
                         )
+                    }
+
+                    // Dynamic wallpapers change on their own, not in a slideshow.
+                    Choice::Dynamic(_) | Choice::DynamicRandom => {
+                        show_slideshow_toggle = false;
+                        slideshow_enabled = false;
+                        page.display_image_view()
                     }
                 },
             ));
@@ -1458,21 +1898,18 @@ pub fn settings() -> Section<crate::pages::Message> {
             let category_selection =
                 dropdown::multi::dropdown(&page.categories, Message::ChangeCategory);
 
-            // Show the add button only on the Colors and Wallpapers pages
-            let add_button =
-                if let Some(Category::Colors | Category::Wallpapers) = page.categories.selected {
-                    let (text, message) = if Some(Category::Colors) == page.categories.selected {
-                        (fl!("add-color"), Message::ColorAddContext)
-                    } else {
-                        (fl!("add-image"), Message::ImageAddDialog)
-                    };
-
-                    let button = button::link(text).trailing_icon(true).on_press(message);
-
-                    Some(button)
-                } else {
-                    None
-                };
+            // Show the add button only on the Colors and Wallpapers pages, and
+            // a button for choosing another folder on the dynamic page.
+            let add_button = match page.categories.selected {
+                Some(Category::Colors) => Some((fl!("add-color"), Message::ColorAddContext)),
+                Some(Category::Wallpapers) => Some((fl!("add-image"), Message::ImageAddDialog)),
+                Some(Category::Dynamic) => Some((
+                    fl!("wallpaper", "change-folder"),
+                    Message::DynamicFolderDialog,
+                )),
+                _ => None,
+            }
+            .map(|(text, message)| button::link(text).trailing_icon(true).on_press(message));
 
             children.push(
                 row::with_capacity(2)
@@ -1515,6 +1952,50 @@ pub fn settings() -> Section<crate::pages::Message> {
                             None
                         },
                     ));
+                }
+
+                // Displays dynamic wallpapers, and their settings
+                Some(Category::Dynamic) => {
+                    let random = matches!(page.selection.active, Choice::DynamicRandom);
+                    let mut random_item =
+                        settings::item::builder(&descriptions[dynamic_random_label]);
+                    if let Some(folder) = page.config.dynamic_folder() {
+                        random_item = random_item.description(folder.display().to_string());
+                    }
+                    children.push(
+                        list_column()
+                            .add(random_item.toggler(random, Message::DynamicRandom))
+                            .into(),
+                    );
+
+                    children.push(widgets::dynamic_select_options(
+                        page,
+                        if let Choice::Dynamic(ref path) = page.selection.active {
+                            Some(path.as_path())
+                        } else {
+                            None
+                        },
+                    ));
+
+                    let coordinate = |value, on_input: fn(String) -> Message| {
+                        text_input("0.0", value)
+                            .on_input(on_input)
+                            .width(Length::Fixed(140.0))
+                    };
+                    children.push(
+                        settings::section()
+                            .title(&descriptions[location_label])
+                            .add(
+                                settings::item::builder(&descriptions[latitude_label])
+                                    .description(&descriptions[location_desc])
+                                    .control(coordinate(&page.dynamic.latitude, Message::Latitude)),
+                            )
+                            .add(settings::item(
+                                &descriptions[longitude_label],
+                                coordinate(&page.dynamic.longitude, Message::Longitude),
+                            ))
+                            .into(),
+                    );
                 }
 
                 _ => (),
