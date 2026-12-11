@@ -1364,6 +1364,7 @@ dependencies = [
 [[package]]
 name = "cosmic-bg-config"
 version = "1.11.0"
+source = "git+https://github.com/LeqitDev/cosmic-bg?branch=master#e96f1952cd06d8c744c1b78de9e49cefde8571b8"
 dependencies = [
  "cosmic-config",
  "derive_setters",
@@ -1376,6 +1377,7 @@ dependencies = [
 [[package]]
 name = "cosmic-bg-dynamic"
 version = "1.0.3"
+source = "git+https://github.com/LeqitDev/cosmic-bg?branch=master#e96f1952cd06d8c744c1b78de9e49cefde8571b8"
 dependencies = [
  "base64 0.22.1",
  "chrono",
